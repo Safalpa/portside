@@ -66,3 +66,7 @@ One exception: a remote file you open for editing is kept in the Windows temp fo
 | Ctrl+V, right-click | Paste |
 | Ctrl+plus, Ctrl+minus, Ctrl+0 | Text size |
 | F2, Del | Rename, delete a host, folder or file |
+
+## License
+
+MIT. Free for anyone to use, change and share. See [LICENSE](LICENSE).

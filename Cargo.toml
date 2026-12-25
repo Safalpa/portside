@@ -3,6 +3,7 @@ name = "portside"
 version = "0.1.0"
 edition = "2024"
 description = "A portable, lightweight SSH client for Windows"
+license = "MIT"
 
 [features]
 # Lets a script drive the real window and take screenshots. Never in release builds.
