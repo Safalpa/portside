@@ -110,6 +110,8 @@ pub struct Settings {
     /// Empty means whatever Windows opens the file with.
     pub editor: String,
     pub download_to: String,
+    /// See `Shared::salt`. Zero until the first start.
+    pub copy_salt: u64,
     pub ai: AiConfig,
 }
 
@@ -126,6 +128,7 @@ impl Default for Settings {
             hidden_files: true,
             editor: String::new(),
             download_to: String::new(),
+            copy_salt: 0,
             ai: AiConfig::default(),
         }
     }
@@ -361,7 +364,7 @@ pub struct KnownHosts(BTreeMap<String, BTreeMap<String, String>>);
 
 impl KnownHosts {
     pub fn check(&self, addr: &str, kind: &str, fingerprint: &str) -> Known {
-        match self.0.get(addr) {
+        match self.0.get(&addr.to_lowercase()) {
             None => Known::New,
             Some(keys) => match keys.get(kind) {
                 Some(f) if f == fingerprint => Known::Same,
@@ -373,10 +376,10 @@ impl KnownHosts {
     }
     /// The type of key seen before at this address.
     pub fn kind(&self, addr: &str) -> Option<String> {
-        self.0.get(addr)?.keys().next().cloned()
+        self.0.get(&addr.to_lowercase())?.keys().next().cloned()
     }
     pub fn trust(&mut self, addr: &str, kind: &str, fingerprint: &str) {
-        self.0.insert(addr.to_owned(), BTreeMap::from([(kind.to_owned(), fingerprint.to_owned())]));
+        self.0.insert(addr.to_lowercase(), BTreeMap::from([(kind.to_owned(), fingerprint.to_owned())]));
     }
 }
 

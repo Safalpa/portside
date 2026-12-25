@@ -113,7 +113,8 @@ pub fn mouse(what: Mouse, col: usize, row: usize, m: Modifiers, mode: TermMode) 
 /// Prepares pasted text. Line ends become Enter, and escape characters are dropped so that
 /// a crafted clipboard can't pretend the paste has ended and run something.
 pub fn paste(text: &str, mode: TermMode) -> Vec<u8> {
-    let clean: String = text.replace("\r\n", "\r").replace('\n', "\r").chars().filter(|c| !matches!(c, '\x1b' | '\u{9b}')).collect();
+    // Control characters are keys, such as Ctrl+C, and could end the paste early or hide what it does.
+    let clean: String = text.replace("\r\n", "\r").replace('\n', "\r").chars().filter(|c| !c.is_control() || matches!(c, '\r' | '\t')).collect();
     if mode.contains(TermMode::BRACKETED_PASTE) {
         format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {

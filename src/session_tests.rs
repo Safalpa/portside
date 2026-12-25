@@ -32,7 +32,7 @@ fn rig() -> Rig {
     let data = temp_data();
     let (bus, rx) = Bus::new(|| {});
     let dir = data.0.clone();
-    let shared = Shared { rt: tokio::runtime::Handle::current(), bus, data, known: Default::default() };
+    let shared = Shared { rt: tokio::runtime::Handle::current(), bus, data, known: Default::default(), salt: 7 };
     Rig { shared: Arc::new(shared), rx: Mutex::new(rx), asked: Mutex::default(), dir }
 }
 
@@ -420,4 +420,37 @@ async fn editing_uploads_each_save() {
     r.wait("settled", || matches!(e.state(), EditState::Open(_))).await;
     e.end();
     assert!(!e.local.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_stay_private_and_out_of_links() {
+    use tokio::io::AsyncWriteExt;
+    let (r, a, b) = (rig(), TestServer::start("a").await, TestServer::start("b").await);
+    a.put("srv/secret.key", b"private");
+    a.put("srv/tool", b"program");
+    a.put("srv/it's\u{202e}odd", b"odd");
+    a.modes.lock().extend([("/srv/secret.key".to_owned(), 0o600), ("/srv/tool".to_owned(), 0o4755)]);
+    std::fs::create_dir_all(b.root.join("tmp")).unwrap();
+    let ((la, _t), (lb, _u)) = (r.open(a.host("deploy")), r.open(b.host("deploy")));
+    r.ready(&la).await;
+    r.ready(&lb).await;
+    let (from, to) = (Fs::Server(la), Fs::Server(lb));
+    let mut q = Queue::new(r.shared.clone());
+    let paths = vec!["/srv/secret.key".to_owned(), "/srv/tool".to_owned()];
+    let end = r.copy(&mut q, Request { from: from.clone(), paths, to: to.clone(), dir: "/tmp".into(), clash: Clash::Replace }).await;
+    assert_eq!(end, JobState::Done);
+    let opened = b.opened.lock().clone();
+    let part = opened.iter().find(|o| o.0.contains("secret.key")).unwrap();
+    assert_eq!(part.1.map(|m| m & 0o777), Some(0o600), "never readable by others, not even while copying");
+    assert_eq!(b.modes.lock().get("/tmp/tool"), Some(&0o755), "set-user-ID is not carried over");
+
+    // Someone else on the server put a link where the unfinished copy goes.
+    b.put("home/deploy/.bashrc", b"mine");
+    b.links.lock().insert("/tmp/x.portside-part".into(), "/home/deploy/.bashrc".into());
+    assert_eq!(to.part_size("/tmp/x.portside-part").await.unwrap(), 0);
+    let mut w = to.write_part("/tmp/x.portside-part", 0, Some(0o600)).await.unwrap();
+    w.write_all(b"new").await.unwrap();
+    w.shutdown().await.unwrap();
+    assert_eq!(b.get("/home/deploy/.bashrc").unwrap(), b"mine");
+    assert_eq!(b.get("/tmp/x.portside-part").unwrap(), b"new");
 }

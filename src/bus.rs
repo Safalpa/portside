@@ -13,8 +13,8 @@ pub enum Msg {
     Ask(Ask),
     /// The shell moved to another folder.
     Cwd(PaneId, String),
-    /// A program put text on the clipboard.
-    Copy(String),
+    /// A program in this terminal wants text on the clipboard.
+    Copy(PaneId, String),
     Shells(Vec<Shell>),
     Listed { list: u64, turn: u64, path: String, result: Result<Vec<Entry>, String> },
     /// A change in a file list finished: what to select, or what went wrong.
@@ -54,4 +54,6 @@ pub struct Shared {
     pub bus: Bus,
     pub data: Data,
     pub known: Mutex<KnownHosts>,
+    /// Makes the names of unfinished copies impossible to guess.
+    pub salt: u64,
 }

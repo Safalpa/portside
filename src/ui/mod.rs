@@ -17,7 +17,7 @@ use crate::edit::{Edit, EditState};
 use crate::files::Fs;
 use crate::layout::{Node, PaneId, Side};
 use crate::local::{LocalShell, Shell};
-use crate::ssh::{Ask, AskKind, Link, State};
+use crate::ssh::{Ask, Link, State};
 use crate::store::{Book, Data, Host, Id as HostId, KnownHosts, SavedTab, SavedWindow, Spot};
 use crate::term::{Size, Terminal};
 use crate::transfer::Queue;
@@ -168,10 +168,16 @@ impl App {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("starting background work");
         let wake = ctx.clone();
         let (bus, rx) = Bus::new(move || wake.request_repaint());
-        let (book, w1) = data.load::<Book>("portside.json");
+        let (mut book, w1) = data.load::<Book>("portside.json");
+        let new_salt = book.settings.copy_salt == 0;
+        if new_salt {
+            let mut b = [0u8; 8];
+            getrandom::fill(&mut b).expect("Windows gives no random numbers");
+            book.settings.copy_salt = u64::from_le_bytes(b);
+        }
         let (known, w2) = data.load::<KnownHosts>("known_hosts.json");
         let (session, w3) = data.load::<SavedWindow>("session.json");
-        let shared = Arc::new(Shared { rt: runtime.handle().clone(), bus, data: data.clone(), known: Mutex::new(known) });
+        let shared = Arc::new(Shared { rt: runtime.handle().clone(), bus, data: data.clone(), known: Mutex::new(known), salt: book.settings.copy_salt });
         let mut app = App {
             panes: HashMap::new(),
             pins: vec![],
@@ -203,7 +209,7 @@ impl App {
             locked: vec![],
             asked_clash: HashSet::new(),
             acts: vec![],
-            dirty: false,
+            dirty: new_salt,
             quitting: false,
             ctx: ctx.clone(),
             runtime: Some(runtime),
@@ -211,7 +217,7 @@ impl App {
         for w in [w1, w2, w3].into_iter().flatten() {
             app.dialogs.push_back(Dialog::notice("A settings file was damaged", &w));
         }
-        // Edited copies left behind by a crash or an open editor.
+        // Asking WSL takes a moment.
         std::thread::spawn(move || {
             shared.bus.send(Msg::Shells(crate::local::shells()));
         });
@@ -307,7 +313,11 @@ impl App {
                 };
                 let used: Vec<u32> = self.panes.values().filter(|p| p.link().is_some_and(|l| l.host.name == host.name)).map(|p| p.slot).collect();
                 slot = (1..).find(|s| !used.contains(s)).unwrap();
-                first = dir.map(|d| format!(" cd -- {}\r", crate::rpath::quote(&d)).into_bytes());
+                match dir {
+                    Some(d) if crate::rpath::plain(&d) => first = Some(format!(" cd -- {}\r", crate::rpath::quote(&d)).into_bytes()),
+                    Some(_) => self.say("This folder's name has unusual characters, so the terminal starts in your home folder."),
+                    None => {}
+                }
                 Body::Ssh(Link::open(self.shared.clone(), id, host, slot, term.clone()))
             }
         };
@@ -322,9 +332,11 @@ impl App {
         let (seen, t) = (Mutex::new(None), term.clone());
         let changed = move |copy: Option<String>| {
             if let Some(c) = copy {
-                bus.send(Msg::Copy(c));
+                bus.send(Msg::Copy(id, c));
             }
-            let dir = t.lock().announced.clone();
+            // Anything shown in a terminal can claim a folder. Looking at one on another computer would
+            // send it the user's Windows login, so only this PC's drives are followed.
+            let dir = t.lock().announced.clone().filter(|d| crate::files::on_a_drive(d));
             let mut seen = seen.lock();
             if let Some(d) = dir.filter(|d| seen.as_ref() != Some(d)) {
                 *seen = Some(d.clone());
@@ -484,7 +496,7 @@ impl App {
                         }
                     }
                 }
-                Msg::Copy(t) => self.set_clipboard(t),
+                Msg::Copy(id, t) => self.copy_from_program(id, t),
                 Msg::Shells(s) => self.shells = s,
                 Msg::Listed { list, turn, path, result } => self.listed(list, turn, path, result),
                 Msg::Did { list, result } => self.did(list, result),
@@ -518,8 +530,7 @@ impl App {
 
     /// Answers a login question from the vault when possible, or shows it.
     fn answer(&mut self, a: Ask) {
-        let saved_kind = matches!(&a.kind, AskKind::Password { note: None } | AskKind::Passphrase { note: None, .. });
-        if saved_kind {
+        if a.kind.takes_saved(a.host.auth) {
             if let Some(s) = self.unsaved.get(&a.host.id).cloned().or_else(|| self.vault.get(&a.host.secret_key()).filter(|_| a.host.has_secret)) {
                 let _ = a.reply.send(vec![s]);
                 return;
@@ -582,6 +593,15 @@ impl App {
         }
     }
 
+    /// A program may set the clipboard only from the terminal in use, and never silently: otherwise
+    /// any server could swap what the user is about to paste somewhere else.
+    fn copy_from_program(&mut self, id: PaneId, t: String) {
+        let used = self.tabs.get(self.cur).is_some_and(|t| t.focus == id) && self.ctx.input(|i| i.focused);
+        if used && t.len() <= 1 << 20 {
+            self.set_clipboard(t);
+            self.say(format!("{} put text on your clipboard", self.pane_name(id)));
+        }
+    }
     fn set_clipboard(&mut self, t: String) {
         if let Err(e) = clip::set_text(t) {
             self.say(format!("Windows did not take the copied text: {e}"));

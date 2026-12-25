@@ -63,6 +63,17 @@ pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// True when every shell reads the quoted path the same way. Some treat `\` or `!` specially even
+/// inside quotes, and typed control characters are keys such as Ctrl+C.
+pub fn plain(p: &str) -> bool {
+    !p.chars().any(|c| c.is_control() || c == '\\' || c == '!')
+}
+
+/// Characters that make text read in another order than it is stored, to disguise it.
+pub fn reorders(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 pub fn valid_name(n: &str) -> Result<(), String> {
     if n.is_empty() || n == "." || n == ".." {
         Err("Enter a name.".into())
@@ -76,14 +87,15 @@ pub fn valid_name(n: &str) -> Result<(), String> {
 /// Makes a remote file name safe to create on Windows.
 pub fn windows_name(n: &str) -> String {
     let mut s: String =
-        n.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+        n.chars().map(|c| if c.is_control() || reorders(c) || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
     while s.ends_with(['.', ' ']) {
         s.pop();
         s.push('_');
     }
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let port = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || port.is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c)));
     if reserved || s.is_empty() { format!("_{s}") } else { s }
 }
 
@@ -139,6 +151,13 @@ mod tests {
         assert_eq!(windows_name("a:b?.txt"), "a_b_.txt");
         assert_eq!(windows_name("con.txt"), "_con.txt");
         assert!(!windows_name("dots..").ends_with('.'));
+        for bad in ["..", ".", "..\\..\\evil.exe", "C:evil", "a:stream", "NUL .txt", "com¹", "gpj\u{202e}exe.scr", "a\0b", ""] {
+            let n = windows_name(bad);
+            assert!(!n.is_empty() && n != "." && n != ".." && !n.contains(['\\', '/', ':', '\0', '\u{202e}']), "{bad:?} became {n:?}");
+        }
+        assert_eq!(windows_name("NUL .txt"), "_NUL .txt");
+        assert_eq!(windows_name("com¹"), "_com¹");
+        assert!(plain("/srv/it's $HOME; rm") && !plain("/srv/a\\'; id; '") && !plain("/srv/\u{3}id\r") && !plain("/a!b"));
         assert!(valid_name("a/b").is_err() && valid_name("..").is_err() && valid_name(".env").is_ok());
     }
 

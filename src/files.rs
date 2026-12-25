@@ -51,6 +51,12 @@ pub fn to_windows(p: &str) -> PathBuf {
     PathBuf::from(if p.len() == 2 && p.ends_with(':') { p + r"\" } else { p })
 }
 
+/// True for a folder on one of this PC's drives, such as `/C:/Users`, and not on another computer.
+pub fn on_a_drive(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && matches!(b.get(3), None | Some(b'/'))
+}
+
 pub fn sftp_error(e: &SftpError) -> String {
     match e {
         SftpError::Status(s) => match s.status_code {
@@ -308,7 +314,7 @@ impl Fs {
                 if !m.file_type().is_dir() {
                     return s.remove_file(p).await.map_err(|e| sftp_error(&e));
                 }
-                if live.probe().await.posix {
+                if rpath::plain(p) && live.probe().await.posix {
                     let (code, _, err) = live.exec(&format!("rm -rf -- {}", rpath::quote(p))).await?;
                     return if code == 0 { Ok(()) } else { Err(first_line(&err)) };
                 }
@@ -353,6 +359,44 @@ impl Fs {
                 let mut f = Self::sftp(l).await?.open_with_flags(p, how).await.map_err(|e| sftp_error(&e))?;
                 f.seek(SeekFrom::Start(at)).await.map_err(io_error)?;
                 Ok(Box::new(f))
+            }
+        }
+    }
+
+    /// The size of an unfinished copy. A link counts as nothing, since someone else may have put it there.
+    pub async fn part_size(&self, p: &str) -> Res<u64> {
+        match self {
+            Fs::Pc => {
+                let w = to_windows(p);
+                blocking(move || Ok(std::fs::symlink_metadata(w).ok().filter(|m| m.is_file()).map_or(0, |m| m.len()))).await
+            }
+            Fs::Server(l) => match Self::sftp(l).await?.symlink_metadata(p).await {
+                Ok(m) if m.file_type().is_symlink() => Ok(0),
+                Ok(m) => Ok(m.size.unwrap_or(0)),
+                Err(e) if missing(&e) => Ok(0),
+                Err(e) => Err(sftp_error(&e)),
+            },
+        }
+    }
+    /// Carries on with an unfinished copy, or starts one: always a new file, never through a link,
+    /// and from the first moment readable only by those who may read the finished one.
+    pub async fn write_part(&self, p: &str, at: u64, mode: Option<u32>) -> Res<Writer> {
+        if at > 0 {
+            return self.write_from(p, at).await;
+        }
+        match self {
+            Fs::Pc => {
+                let w = to_windows(p);
+                let _ = tokio::fs::remove_file(&w).await;
+                Ok(Box::new(tokio::fs::File::create_new(w).await.map_err(io_error)?))
+            }
+            Fs::Server(l) => {
+                let s = Self::sftp(l).await?;
+                let _ = s.remove_file(p).await;
+                let mut a = FileAttributes::empty();
+                a.permissions = mode.map(|m| m | 0o200);
+                let how = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+                Ok(Box::new(s.open_with_flags_and_attributes(p, how, a).await.map_err(|e| sftp_error(&e))?))
             }
         }
     }
@@ -403,12 +447,12 @@ impl Fs {
         }
     }
 
-    /// Reads a whole small file, for editing.
-    pub async fn read_all(&self, p: &str) -> Res<Vec<u8>> {
+    /// Reads a whole small file, for editing. Fails beyond `limit`, whatever size the server claimed.
+    pub async fn read_all(&self, p: &str, limit: u64) -> Res<Vec<u8>> {
         use tokio::io::AsyncReadExt;
         let mut v = vec![];
-        self.read_from(p, 0).await?.read_to_end(&mut v).await.map_err(io_error)?;
-        Ok(v)
+        self.read_from(p, 0).await?.take(limit + 1).read_to_end(&mut v).await.map_err(io_error)?;
+        if v.len() as u64 > limit { Err("This file is too large to edit. Download it instead.".into()) } else { Ok(v) }
     }
     /// Writes into the existing file, so its owner, permissions and links stay as they are.
     pub async fn write_all(&self, p: &str, bytes: &[u8]) -> Res<()> {
@@ -442,6 +486,19 @@ fn delete_tree(s: &SftpSession, p: String) -> std::pin::Pin<Box<dyn Future<Outpu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_drives_of_this_pc_are_followed() {
+        for ok in ["/C:", "/C:/", "/d:/work/x"] {
+            assert!(on_a_drive(ok), "{ok}");
+        }
+        for bad in [r"\\evil\share", r"\\?\UNC\evil\share", r"\\.\pipe\x", "//evil/share", r"\??\UNC\evil\s"] {
+            assert!(!on_a_drive(&from_windows(bad)), "{bad}");
+        }
+        for bad in ["/UNC/evil/share", "//evil/share", "/", "", "/home/me", "/C:evil"] {
+            assert!(!on_a_drive(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn windows_paths_round_trip() {

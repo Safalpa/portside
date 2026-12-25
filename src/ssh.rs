@@ -49,6 +49,18 @@ pub enum AskKind {
     Questions { title: String, text: String, prompts: Vec<(String, bool)> },
 }
 
+impl AskKind {
+    /// Whether the saved secret may answer this by itself. With a key file the saved secret is its
+    /// passphrase, so a server that also asks for a password must never get it.
+    pub fn takes_saved(&self, auth: Auth) -> bool {
+        match self {
+            AskKind::Password { note: None } => auth == Auth::Password,
+            AskKind::Passphrase { note: None, .. } => auth == Auth::Key,
+            _ => false,
+        }
+    }
+}
+
 enum Cmd {
     Input(Vec<u8>),
     Resize,
@@ -61,6 +73,8 @@ enum Cmd {
 /// Runs in the user's shell, whatever it is. Prints the system's name and the process id of
 /// this connection's login shell, whose current folder is then read without typing anything.
 const PROBE: &str = r#"exec sh -c 'u=$(uname -s 2>/dev/null); [ -r /etc/os-release ] && . /etc/os-release; echo "os ${PRETTY_NAME:-$u}"; for f in /proc/[0-9]*/stat; do l=; read -r l 2>/dev/null <"$f" || continue; p=${f#/proc/}; r=${l##*) }; set -- $r; if [ "$2" = "$PPID" ] && [ "$5" != 0 ]; then echo "pid ${p%/stat}"; fi; done; true'"#;
+
+const MAX_OUTPUT: usize = 1 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Probe {
@@ -130,8 +144,9 @@ impl Live {
         let (mut code, mut out, mut err) = (None, vec![], vec![]);
         while let Some(m) = ch.wait().await {
             match m {
-                ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
+                // The rest is dropped, so a server can't fill the memory.
+                ChannelMsg::Data { data } if out.len() < MAX_OUTPUT => out.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, .. } if err.len() < MAX_OUTPUT => err.extend_from_slice(&data),
                 ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
                 ChannelMsg::Failure => return Err("The server doesn't allow running commands.".into()),
                 _ => {}
@@ -362,6 +377,8 @@ async fn patiently<T>(me: &Inner, f: impl Future<Output = T>) -> Result<T, Fail>
 
 async fn connect(me: &Arc<Inner>) -> Result<Arc<Live>, Fail> {
     let mut preferred = russh::Preferred::default();
+    // Like OpenSSH, don't accept an identity proved with the broken SHA-1.
+    preferred.key = preferred.key.iter().filter(|a| !matches!(a, Algorithm::Rsa { hash: None })).cloned().collect::<Vec<_>>().into();
     // Ask for the kind of key already known, so a server gaining another kind raises no alarm.
     if let Some(kind) = me.shared.known.lock().kind(&me.address())
         && let Some(i) = preferred.key.iter().position(|a| same_key_kind(a, &kind))
@@ -709,7 +726,7 @@ async fn shell(me: &Arc<Inner>, live: &Arc<Live>, rx: &mut mpsc::UnboundedReceiv
                         let _ = out.send(Out::Bytes(fed.reply));
                     }
                     if let Some(text) = fed.copy {
-                        me.shared.bus.send(Msg::Copy(text));
+                        me.shared.bus.send(Msg::Copy(me.pane, text));
                     }
                     if let Some(dir) = told {
                         me.set_cwd(dir);
@@ -767,6 +784,17 @@ async fn follow(me: Arc<Inner>, live: Arc<Live>, activity: Arc<Notify>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_secret_only_answers_its_own_question() {
+        let password = AskKind::Password { note: None };
+        let phrase = AskKind::Passphrase { path: "k".into(), note: None };
+        assert!(password.takes_saved(Auth::Password) && phrase.takes_saved(Auth::Key));
+        assert!(!password.takes_saved(Auth::Key), "a server asking for a password must not get the key's passphrase");
+        assert!(!password.takes_saved(Auth::Ask) && !phrase.takes_saved(Auth::Password));
+        assert!(!AskKind::Password { note: Some("wrong".into()) }.takes_saved(Auth::Password));
+        assert!(!AskKind::Questions { title: "".into(), text: "".into(), prompts: vec![] }.takes_saved(Auth::Password));
+    }
 
     #[test]
     fn probe_output() {

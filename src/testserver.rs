@@ -27,10 +27,16 @@ pub struct Ctl {
     /// Milliseconds each file read or write takes.
     pub slow: AtomicU64,
     pub logins: AtomicU32,
+    /// Takes any key, then asks for a password as well, to see what it is given.
+    pub greedy: AtomicBool,
+    /// Every password tried.
+    pub tried: Mutex<Vec<String>>,
     pub size: Mutex<(u32, u32)>,
     pub commands: Mutex<Vec<String>>,
     pub links: Mutex<HashMap<String, String>>,
     pub modes: Mutex<HashMap<String, u32>>,
+    /// Every file opened, with the permissions asked for.
+    pub opened: Mutex<Vec<(String, Option<u32>)>>,
     /// Replies to shell commands, for screenshots.
     pub canned: Mutex<HashMap<String, String>>,
     conns: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -95,10 +101,13 @@ impl TestServer {
             away: AtomicBool::new(false),
             slow: AtomicU64::new(0),
             logins: AtomicU32::new(0),
+            greedy: AtomicBool::new(false),
+            tried: Mutex::default(),
             size: Mutex::default(),
             commands: Mutex::default(),
             links: Mutex::default(),
             modes: Mutex::default(),
+            opened: Mutex::default(),
             canned: Mutex::default(),
             conns: Mutex::default(),
             folders: Mutex::default(),
@@ -216,12 +225,16 @@ impl russh::server::Handler for Conn {
         Ok(reject(Self::methods(user), false))
     }
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.ctl.tried.lock().push(password.to_owned());
         if password == "secret" && matches!(user, "deploy" | "root") {
             return Ok(Auth::Accept);
         }
         Ok(reject(Self::methods(user), false))
     }
     async fn auth_publickey(&mut self, user: &str, _: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        if self.ctl.greedy.load(SeqCst) {
+            return Ok(reject(&[MethodKind::Password], true));
+        }
         Ok(if user == "keyed" { Auth::Accept } else { reject(Self::methods(user), false) })
     }
     async fn auth_keyboard_interactive<'a>(&mut self, _: &str, _: &str, r: Option<Response<'a>>) -> Result<Auth, Self::Error> {
@@ -465,7 +478,11 @@ impl russh_sftp::server::Handler for Sftp {
             _ => Err(StatusCode::Eof),
         }
     }
-    async fn open(&mut self, id: u32, p: SftpString, how: OpenFlags, _: FileAttributes) -> R<Handle> {
+    async fn open(&mut self, id: u32, p: SftpString, how: OpenFlags, a: FileAttributes) -> R<Handle> {
+        if how.contains(OpenFlags::EXCLUDE) && self.ctl.links.lock().contains_key(&text(&p)) {
+            return Err(StatusCode::Failure);
+        }
+        self.ctl.opened.lock().push((text(&p), a.permissions));
         let f = std::fs::File::options()
             .read(how.contains(OpenFlags::READ))
             .write(how.contains(OpenFlags::WRITE))

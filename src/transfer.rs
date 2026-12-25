@@ -267,6 +267,7 @@ impl Job {
 
         if req.from.same(&req.to)
             && let Some(live) = req.to.link().and_then(|l| l.live())
+            && targets.iter().all(|(a, b)| rpath::plain(a) && rpath::plain(b))
             && live.probe().await.posix
         {
             return self.copy_on_server(&live, targets).await;
@@ -379,14 +380,17 @@ impl Job {
         if existing.as_ref().is_some_and(|e| e.dir) {
             return Err("there is a folder with this name.".into());
         }
-        let part = part_path(&dst, i);
+        // Replacing keeps the permissions the file had there. Never copies set-user-ID, which would
+        // let others on that server run a file from somewhere else as this user.
+        let mode = existing.as_ref().map(|e| e.mode).filter(|m| *m > 0).or((i.mode > 0).then_some(i.mode)).map(|m| m & 0o777);
+        let part = part_path(&dst, i, self.shared.salt);
         self.parts.lock().insert(part.clone(), ());
-        let have = to.stat(&part).await?.map_or(0, |e| e.size);
+        let have = to.part_size(&part).await?;
         let start = if have <= i.size { have.saturating_sub(REWIND) } else { 0 };
         self.count(start);
 
         let mut r = from.read_from(&i.src, start).await?;
-        let mut w = to.write_from(&part, start).await?;
+        let mut w = to.write_part(&part, start, mode).await?;
         let mut buf = vec![0u8; 256 << 10];
         let mut at = start;
         loop {
@@ -405,8 +409,6 @@ impl Job {
         if at < i.size {
             return Err("it became shorter while it was being copied. Try again.".into());
         }
-        // Replacing keeps the permissions the file had there.
-        let mode = existing.map(|e| e.mode).filter(|m| *m > 0).or((i.mode > 0).then_some(i.mode));
         to.finish(&part, &dst, mode, i.mtime).await?;
         self.parts.lock().remove(&part);
         Ok(())
@@ -441,9 +443,10 @@ impl Job {
 }
 
 /// The name holds what the source looked like, so a changed file is never resumed by mistake.
-fn part_path(dst: &str, i: &Item) -> String {
+/// The salt keeps others on a shared server from putting a file of theirs there first.
+fn part_path(dst: &str, i: &Item, salt: u64) -> String {
     let mut h = DefaultHasher::new();
-    (&i.src, i.size, i.mtime).hash(&mut h);
+    (salt, &i.src, i.size, i.mtime).hash(&mut h);
     let name: String = rpath::name(dst).chars().take(80).collect();
-    rpath::join(rpath::parent(dst), &format!(".{name}.{:08x}.portside-part", h.finish() as u32))
+    rpath::join(rpath::parent(dst), &format!(".{name}.{:016x}.portside-part", h.finish()))
 }

@@ -100,12 +100,16 @@ impl App {
 
     /// Pastes, but asks first when several lines could run by themselves.
     pub fn paste(&mut self, id: PaneId) {
-        let text = self.clipboard().replace("\r\n", "\n");
+        // A lone carriage return is Enter too, so it counts as a line.
+        let text = self.clipboard().replace("\r\n", "\n").replace('\r', "\n");
         let text = if text.trim_end_matches('\n').contains('\n') { text } else { text.trim_end_matches('\n').to_owned() };
         if text.is_empty() {
             return;
         }
-        let editor = self.panes.get(&id).is_some_and(|p| p.term.lock().mode().contains(TermMode::ALT_SCREEN));
+        // An editor that knows a paste from typing won't run the lines. Asking only about the full
+        // screen isn't enough: tmux uses it too, with an ordinary shell inside.
+        let safe = TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE;
+        let editor = self.targets(id).iter().all(|t| self.panes.get(t).is_some_and(|p| p.term.lock().mode().contains(safe)));
         if !text.contains('\n') || editor {
             return self.type_in(id, |m| Some(keys::paste(&text, m)));
         }

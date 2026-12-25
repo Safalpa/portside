@@ -136,7 +136,7 @@ impl Edit {
         if seen.0 > LIMIT {
             return Err("This file is too large to edit. Download it instead.".into());
         }
-        let bytes = self.fs.read_all(&self.remote).await?;
+        let bytes = self.fs.read_all(&self.remote, LIMIT).await?;
         std::fs::create_dir_all(self.local.parent().unwrap()).map_err(text)?;
         std::fs::write(&self.local, bytes).map_err(text)?;
         let mut saved = changed(&self.local);

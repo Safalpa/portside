@@ -64,7 +64,7 @@ pub async fn suggest(c: &AiConfig, key: Option<Zeroizing<String>>, q: &Question)
     }?;
     // A line break would run the first line as soon as it is put at the prompt.
     let command = s.command.trim().trim_matches('`').lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>();
-    let command = command.join(" ; ").chars().filter(|c| !c.is_control()).collect();
+    let command = command.join(" ; ").chars().filter(|c| !c.is_control() && !crate::rpath::reorders(*c)).collect();
     Ok(Suggestion { command, note: s.note.trim().to_owned() })
 }
 
@@ -128,8 +128,18 @@ fn messages(q: &Question) -> Value {
     json!([{ "role": "system", "content": format!("{RULES}{JSON_RULE}") }, { "role": "user", "content": prompt(q) }])
 }
 
+/// A key may cross the network only encrypted. Plain http is fine within this PC.
+fn hides_key(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    let host = u.host_str().unwrap_or("").trim_matches(['[', ']']);
+    u.scheme() == "https" || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
 async fn openai(c: &AiConfig, key: Option<Zeroizing<String>>, q: &Question) -> Result<Suggestion, String> {
     let url = format!("{}/chat/completions", or(&c.url, OPENAI_URL).trim_end_matches('/'));
+    if key.is_some() && !hides_key(&url) {
+        return Err("Your API key would be sent unencrypted. Use an https:// address, or leave the key empty.".into());
+    }
     let v = post(url, key.as_ref().map(|k| k.as_str()), json!({ "model": c.model, "messages": messages(q) }), "the AI service").await?;
     read(v["choices"][0]["message"]["content"].as_str())
 }
@@ -194,6 +204,16 @@ mod tests {
         }
         for c in ["df -h", "ls -la /var/form", "grep -R permission .", "tar czf add.tgz dd-notes", "chmod +x a.sh", "systemctl status nginx"] {
             assert_eq!(danger(c), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn keys_never_travel_unencrypted() {
+        for ok in ["https://api.example.com/v1", "http://localhost:1234/v1", "http://127.0.0.1:9", "http://[::1]:9/v1"] {
+            assert!(hides_key(ok), "{ok}");
+        }
+        for bad in ["http://api.example.com/v1", "http://192.168.1.5:1234", "http://localhost.evil.example", "http://127.0.0.1@evil.example/", "x"] {
+            assert!(!hides_key(bad), "{bad}");
         }
     }
 

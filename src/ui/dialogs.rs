@@ -111,7 +111,7 @@ impl Dialog {
 
     pub fn paste(text: String, into: String, pane: PaneId) -> Dialog {
         let lines: Vec<&str> = text.lines().collect();
-        let mut code = lines.iter().take(6).map(|l| l.chars().take(300).collect::<String>()).collect::<Vec<_>>().join("\n");
+        let mut code = lines.iter().take(6).map(|l| if l.chars().count() > 300 { l.chars().take(300).collect::<String>() + " … (longer)" } else { (*l).to_owned() }).collect::<Vec<_>>().join("\n");
         if lines.len() > 6 {
             code += &format!("\nand {} more", lines.len() - 6);
         }
@@ -694,7 +694,7 @@ impl App {
             has_secret: f.old.has_secret,
         };
         // A saved password must not be sent to a different server or as a different user.
-        let same = h.auth == f.old.auth && h.address == f.old.address && h.user == f.old.user && h.key_path == f.old.key_path;
+        let same = h.auth == f.old.auth && h.address == f.old.address && h.port == f.old.port && h.user == f.old.user && h.key_path == f.old.key_path;
         let quick = f.old.id == 0;
         let id = self.book.put_host(h).map_err(|e| ("name", e))?;
         if !f.secret.is_empty() && f.auth != Auth::Ask {
@@ -714,6 +714,12 @@ impl App {
         }
         self.dirty = true;
         Ok(id)
+    }
+
+    /// The saved key belongs to the address it was entered for, and never goes to another one.
+    fn keeps_ai_key(&self, f: &AiForm) -> bool {
+        let ai = &self.book.settings.ai;
+        f.on && ai.kind == f.kind && ai.url == f.url.trim()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -747,7 +753,7 @@ impl App {
         let mut go = enter && ui.memory(|m| m.focused().is_none());
         if f.kind != AiKind::Local {
             let r = page.spot(ui, 0, 3, "API key");
-            let kept = f.on && self.book.settings.ai.kind == f.kind;
+            let kept = self.keeps_ai_key(f);
             let hint = if kept { "Saved. Type to replace it" } else { "Kept encrypted on this PC" };
             go |= kit::field(ui, r, id.with("key"), &mut f.key, Field { hint, password: true, ..Default::default() }).lost_focus() && enter;
             page.next();
@@ -799,7 +805,7 @@ impl App {
         }
         let cfg = AiConfig { on: true, kind: f.kind, url, model: f.model.trim().to_owned() };
         let typed = f.key.trim().to_owned();
-        let kept = self.book.settings.ai.kind == f.kind && f.on;
+        let kept = self.keeps_ai_key(f);
         let key = if typed.is_empty() { if kept { self.ai_key() } else { None } } else { Some(Zeroizing::new(typed)) };
         if f.kind == AiKind::Claude && key.is_none() {
             f.error = Some("Enter your API key.".into());

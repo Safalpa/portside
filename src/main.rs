@@ -4,6 +4,8 @@ use portside::store::{Book, Data};
 use portside::ui::App;
 
 fn main() {
+    // Never load a DLL from whatever folder the app happened to be started in.
+    unsafe { windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW(windows_sys::w!("")) };
     let r = Data::locate().map_err(|e| format!("{e:#}\n\nMove the Portside folder somewhere you can save files, such as Documents.")).and_then(|d| run(d).map_err(|e| e.to_string()));
     if let Err(e) = r {
         rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Portside").set_description(e).show();

@@ -16,7 +16,7 @@ pub struct Shell {
 }
 
 pub fn on_path(exe: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file())
+    std::env::split_paths(&std::env::var_os("PATH")?).filter(|d| d.is_absolute()).map(|d| d.join(exe)).find(|p| p.is_file())
 }
 
 /// Makes PowerShell say which folder it is in, keeping the user's own prompt.
@@ -82,6 +82,10 @@ impl LocalShell {
         changed: impl Fn(Option<String>) + Send + 'static,
         ended: impl FnOnce() + Send + 'static,
     ) -> Result<LocalShell> {
+        // The library behind this would load it, and so run whatever code is in it.
+        if std::env::current_exe().is_ok_and(|e| e.with_file_name("conpty.dll").exists()) {
+            anyhow::bail!("there is a conpty.dll beside Portside.exe that doesn't belong to it. Delete it and try again.");
+        }
         let pair = native_pty_system().openpty(pty_size(term.lock().size()))?;
         let mut cmd = CommandBuilder::new(&shell.program);
         cmd.args(&shell.args);

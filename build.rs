@@ -6,5 +6,8 @@ fn main() {
         let mut r = winresource::WindowsResource::new();
         r.set_icon("assets/icon.ico").set("ProductName", "Portside").set("FileDescription", "Portside");
         r.compile().expect("adding the icon");
+        // Windows' own DLLs come only from System32, never from the folder the exe is in: a portable
+        // app is often started from Downloads, where anything may have landed.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
 }

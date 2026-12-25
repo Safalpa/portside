@@ -110,6 +110,10 @@ impl App {
     pub fn edited(&self) -> Vec<PathBuf> {
         self.edits.iter().map(|e| e.local.clone()).collect()
     }
+    /// The folder the app believes this terminal is in.
+    pub fn folder_of(&self, p: crate::layout::PaneId) -> Option<String> {
+        self.panes[&p].cwd.clone()
+    }
     pub fn data_folder(&self) -> PathBuf {
         self.shared.data.0.clone()
     }
